@@ -361,9 +361,10 @@ typedef uint64 *pagetable_t; // 512 PTEs
 #define PGSHIFT 12  // bits of offset within a page
 
 #ifdef LAB_PGTBL
-#define SUPERPGSIZE (2 * (1 << 20)) // bytes per page
-#define SUPERPGROUNDUP(sz)  (((sz)+SUPERPGSIZE-1) & ~(SUPERPGSIZE-1))
-#define SUPERPGROUNDDOWN(sz) (SUPERPGROUNDUP(sz)-SUPERPGSIZE)
+#define SUPERPGSIZE       (2L * 1024 * 1024)
+#define SUPERPGMASK       (((uint64)SUPERPGSIZE) - 1)
+#define SUPERPGROUNDUP(sz)   ((((uint64)(sz)) + SUPERPGMASK) & ~SUPERPGMASK)
+#define SUPERPGROUNDDOWN(a)  (((uint64)(a)) & ~SUPERPGMASK)
 #endif
 
 #define PGROUNDUP(sz)  (((sz)+PGSIZE-1) & ~(PGSIZE-1))
