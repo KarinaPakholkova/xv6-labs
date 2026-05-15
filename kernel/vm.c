@@ -299,27 +299,42 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
+  int need_sfence = 0;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      continue; // page table entry hasn't been allocated
+
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+      continue; // physical page hasn't been allocated
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+
+    // если страница была writable, делаем её COW
+    if(flags & PTE_W){
+      flags = (flags & ~PTE_W) | PTE_COW;
+      *pte = PA2PTE(pa) | flags;
+      need_sfence = 1;
     }
+
+    // в child отображаем ту же самую физическую страницу
+    if(mappages(new, i, PGSIZE, pa, flags) != 0)
+      goto err;
+
+    // теперь у страницы на одну ссылку больше
+    kaddref((void*)pa);
   }
+
+  if(need_sfence)
+    sfence_vma();
+
   return 0;
 
- err:
+err:
   uvmunmap(new, 0, i / PGSIZE, 1);
+  if(need_sfence)
+    sfence_vma();
   return -1;
 }
 
@@ -349,28 +364,41 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
-  
+
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+    if(pa0 == 0){
+      if((pa0 = vmfault(pagetable, va0, 0)) == 0)
         return -1;
-      }
     }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
+    if(pte == 0)
+      return -1;
+
+    // если это COW-страница, сначала разруливаем copy-on-write
+    if(*pte & PTE_COW){
+      if((pa0 = vmfault(pagetable, va0, 0)) == 0)
+        return -1;
+      pte = walk(pagetable, va0, 0);
+      if(pte == 0)
+        return -1;
+    }
+
+    // после vmfault() страница уже должна быть writable
     if((*pte & PTE_W) == 0)
       return -1;
-      
+
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
+
     memmove((void *)(pa0 + (dstva - va0)), src, n);
 
     len -= n;
     src += n;
     dstva = va0 + PGSIZE;
   }
+
   return 0;
 }
 
@@ -452,23 +480,67 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
-  uint64 mem;
+  uint64 mem, pa;
+  uint flags;
+  pte_t *pte;
   struct proc *p = myproc();
 
-  if (va >= p->sz)
+  if(va >= p->sz)
     return 0;
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+
+  pte = walk(pagetable, va, 0);
+
+  // 1) старый сценарий lazy allocation:
+  //    страницы ещё нет или PTE невалиден
+  if(pte == 0 || (*pte & PTE_V) == 0){
+    mem = (uint64)kalloc();
+    if(mem == 0){
+      setkilled(p);
+      return 0;
+    }
+
+    memset((void *)mem, 0, PGSIZE);
+    if(mappages(pagetable, va, PGSIZE, mem, PTE_W | PTE_U | PTE_R) != 0){
+      kfree((void *)mem);
+      setkilled(p);
+      return 0;
+    }
+
+    return mem;
+  }
+
+  // 2) это не user-page, или fault на чтение, или вообще не COW
+  if(((*pte & PTE_U) == 0) || read || ((*pte & PTE_COW) == 0))
+    return 0;
+
+  pa = PTE2PA(*pte);
+
+  // 3) оптимизация: если страница больше ни с кем не разделяется,
+  //    можно просто вернуть ей writable без копирования
+  if(kgetref((void *)pa) == 1){
+    *pte = PA2PTE(pa) | ((PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW);
+    sfence_vma();
+    return pa;
+  }
+
+  // 4) обычный COW: выделяем новую страницу и копируем содержимое
+  mem = (uint64)kalloc();
+  if(mem == 0){
+    setkilled(p);
     return 0;
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
-    return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
-    return 0;
-  }
+
+  memmove((void *)mem, (void *)pa, PGSIZE);
+  flags = (PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW;
+  *pte = PA2PTE(mem) | flags;
+
+  sfence_vma();
+
+  // старая страница нам больше не нужна в этом процессе
+  kfree((void *)pa);
+
   return mem;
 }
 

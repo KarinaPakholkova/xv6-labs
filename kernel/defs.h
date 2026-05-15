@@ -56,9 +56,12 @@ void            itrunc(struct inode*);
 void            ireclaim(int);
 
 // kalloc.c
-void*           kalloc(void);
-void            kfree(void *);
-void            kinit(void);
+
+void* kalloc(void);
+void kfree(void *);
+void kinit(void);
+void kaddref(void *);
+int  kgetref(void *);
 
 // log.c
 void            initlog(int, struct superblock*);
