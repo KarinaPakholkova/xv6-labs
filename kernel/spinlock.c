@@ -124,29 +124,49 @@ release(struct spinlock *lk)
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  while (1) {
+    // Ждем, пока нет ожидающих или активных писателей
+    while (__atomic_load_n(&rwlk->wait_writers, __ATOMIC_SEQ_CST) > 0 ||
+           (__atomic_load_n(&rwlk->state, __ATOMIC_SEQ_CST) & 0x80000000)) {
+      // spin
+    }
+    
+    // Пытаемся инкрементировать счетчик читателей
+    uint32 state = __atomic_load_n(&rwlk->state, __ATOMIC_SEQ_CST);
+    if (!(state & 0x80000000)) {
+      if (__atomic_compare_exchange_n(&rwlk->state, &state, state + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        break; // Успешно взяли блокировку на чтение
+      }
+    }
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  __atomic_sub_fetch(&rwlk->state, 1, __ATOMIC_SEQ_CST);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  __atomic_add_fetch(&rwlk->wait_writers, 1, __ATOMIC_SEQ_CST);
+  
+  while (1) {
+    uint32 expected = 0;
+    // Писатель может захватить блокировку только если state == 0 (нет читателей и писателей)
+    if (__atomic_compare_exchange_n(&rwlk->state, &expected, 0x80000000, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+      break;
+    }
+  }
+  
+  __atomic_sub_fetch(&rwlk->wait_writers, 1, __ATOMIC_SEQ_CST);
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  __atomic_store_n(&rwlk->state, 0, __ATOMIC_SEQ_CST);
 }
 
 void
@@ -180,8 +200,8 @@ write_release(struct rwspinlock *rwlk)
 void
 initrwlock(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  initlock(&rwlk->l, "rwlk");
+  rwlk->state = 0;
+  rwlk->wait_writers = 0;
 }
 
 // Test rwspinlock implementation.

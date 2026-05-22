@@ -14,7 +14,7 @@ struct spinlock {
 #ifdef LAB_LOCK
 // Reader-writer lock.
 struct rwspinlock {
-  // Replace this with your implementation.
-  struct spinlock l;
+  uint32 state;        // Младшие биты - число читателей, 31-й бит (0x80000000) - флаг писателя
+  uint32 wait_writers; // Количество ожидающих писателей (для приоритета писателей)
 };
 #endif
